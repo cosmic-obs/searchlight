@@ -67,9 +67,9 @@ button { font: inherit; color: inherit; }
 .caption .soft { color: var(--soft); }
 .caption.folded { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .caption.folded br, .caption.folded .soft { display: none; }
-.compass-row { display: flex; align-items: center; gap: 8px; margin-top: 8px; pointer-events: none; }
-#compass { pointer-events: auto; min-height: 36px; color: var(--accent); }
-#compass[aria-pressed="true"] { color: var(--bg); background: var(--accent); border-color: var(--accent); }
+.compass-row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-top: 8px; pointer-events: none; }
+.compass-row .pill { pointer-events: auto; min-height: 36px; color: var(--accent); }
+.compass-row .pill[aria-pressed="true"] { color: var(--bg); background: var(--accent); border-color: var(--accent); }
 #bearing { width: 8ch; text-align: right; font-variant-numeric: tabular-nums; }
 #bearing:empty { display: none; }
 #compass-msg:not(:empty) { font-size: 13px; background: var(--panel); padding: 5px 9px; border-radius: 10px; }
@@ -192,6 +192,12 @@ input[type="range"]::-moz-range-thumb { width: 16px; height: 16px; border-radius
       </svg>
       Compass<span id="bearing"></span>
     </button>
+    <button type="button" class="pill" id="level" aria-pressed="false" title="Keep the horizon level as you tilt your phone">
+      <svg width="16" height="16" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" aria-hidden="true">
+        <path d="M1 10h6m6 0h6M5 6a6.4 6.4 0 0 1 10 0M5 14a6.4 6.4 0 0 0 10 0"/><circle cx="10" cy="10" r="1"/>
+      </svg>
+      Level
+    </button>
     <span id="compass-msg" role="status"></span>
   </div>
 </header>
@@ -219,7 +225,7 @@ input[type="range"]::-moz-range-thumb { width: 16px; height: 16px; border-radius
   </ul>
   <p>Drag to turn the view, pinch or scroll to zoom toward the pointer, and right-drag (or drag with two fingers) to move it. Double-click or double-tap anything to fly to it and turn about it there. Tap or hover over something for its distance and where it is in your sky.</p>
   <p><b>Galaxy</b> and <b>Nearby</b> hold the galaxy still, so you watch your horizon swing round the Sun. <b>Horizon</b> holds your ground level instead, so you watch the galaxy wheel round you through the night. Pick a night and a time with the sliders, or press Play.</p>
-  <p id="compass-help" hidden>In <b>Horizon</b>, choose your location and tap <b>Compass</b>. Turn with your phone to face the same direction in the model. Drag up or down to change the viewing angle, or pinch to zoom. Tap <b>Compass</b> again to turn freely. The bearing is approximate and can be affected by nearby magnets.</p>
+  <p id="compass-help" hidden>In <b>Horizon</b>, tap <b>Level</b> to keep the horizon aligned with the ground as you tilt your phone. Drag sideways to turn, or choose your location and tap <b>Compass</b> to follow the direction you face. Nearby magnets can affect the bearing. Use either option or both, pinch to zoom, and tap again to switch each one off.</p>
   <p>Each Messier object sits at its distance, in its direction from the Sun. The arms are drawn from a simple model of the galaxy's spiral, so their shapes are approximate; the distances are catalogue values.</p>
   <p class="more">More night-sky pages: <a href="../messier/">Messier Calendar</a> · <a href="../planets/">Planet Calendar</a> · <a href="../milky-way/">Milky Way Unrolled</a> · <a href="../">all</a></p>
 </section>
@@ -940,6 +946,11 @@ let ranked = null;
 function declutter() {
   ranked = ranked || PRIORITY();
   const kept = [];
+  // Keep the sensor controls clear of labels as the horizon moves behind them.
+  if (!$('compass-row').hidden) {
+    kept.push($('compass').getBoundingClientRect(), $('level').getBoundingClientRect());
+    if (compassMsg.textContent) kept.push(compassMsg.getBoundingClientRect());
+  }
   for (const o of ranked) {
     const el = o.element;
     if (!o.visible || el.style.display === 'none') continue;
@@ -989,80 +1000,135 @@ function magDeclination(lat, lon) {
   return Math.atan2(east, north) * R2D;
 }
 
-// ---------- optional phone compass in Horizon ----------
-const compassButton = $('compass'), compassMsg = $('compass-msg'), bearing = $('bearing');
+// ---------- optional phone sensors in Horizon ----------
+const compassMsg = $('compass-msg'), bearing = $('bearing');
 $('compass-help').hidden = !mobile;
-let tracking = null;
+const screenAngle = () => screen.orientation?.angle ?? window.orientation ?? 0;
+// Each toggle owns its request and listeners. Level works with relative orientation alone,
+// including on phones that have no compass or decline magnetometer access.
+function orientationToggle(id, read, release) {
+  const button = $(id), absolute = id === 'compass';
+  const waiting = absolute ? 'Waiting for compass…' : 'Waiting for tilt…';
+  let session = null;
+  function onOrientation(e) {
+    if (!session || !read(e)) return;
+    if (session.timeout) {
+      clearTimeout(session.timeout);
+      session.timeout = 0;
+      if (compassMsg.textContent === waiting) compassMsg.textContent = '';
+      hint.style.opacity = '0';
+      dirty = true;
+    }
+  }
+  function stop(message = '') {
+    clearTimeout(session?.timeout);
+    session = null;
+    window.removeEventListener('deviceorientation', onOrientation);
+    window.removeEventListener('deviceorientationabsolute', onOrientation);
+    release();
+    button.setAttribute('aria-pressed', 'false');
+    compassMsg.textContent = message;
+    dirty = true;
+  }
+  button.addEventListener('click', async () => {
+    if (session) return stop();
+    if (!window.isSecureContext) return stop('Open this page over HTTPS to use the phone sensors.');
+    if (!window.DeviceOrientationEvent) return stop('Orientation unavailable in this browser. Drag to turn.');
+    const request = {};
+    session = request;
+    button.setAttribute('aria-pressed', 'true');
+    compassMsg.textContent = waiting;
+    dirty = true;
+    if (typeof DeviceOrientationEvent.requestPermission === 'function') {
+      let granted = false;
+      try { granted = await DeviceOrientationEvent.requestPermission(absolute) === 'granted'; } catch {}
+      if (session !== request) return; // cancelled or left Horizon during the permission prompt
+      if (!granted) return stop('Allow motion and orientation access to use this option.');
+    }
+    window.addEventListener('deviceorientationabsolute', onOrientation);
+    window.addEventListener('deviceorientation', onOrientation);
+    session.timeout = setTimeout(() => stop(`No ${absolute ? 'compass' : 'tilt'} reading. Drag to turn or tap to retry.`), 4000);
+  });
+  window.addEventListener('pagehide', () => stop());
+  return stop;
+}
+
+let tracking = null, tilt = null;
 function magneticHeading(e) {
-  const angle = screen.orientation?.angle ?? window.orientation ?? 0;
   const b = (e.beta ?? 0) * D2R, g = (e.gamma ?? 0) * D2R;
-  // Use the screen's top edge like a map when flat, and the back of the phone when upright.
-  const flat = Math.cos(b) * Math.cos(g) > Math.SQRT1_2;
   const h = e.webkitCompassHeading;
-  if (Number.isFinite(h) && h >= 0 && h < 360 && !(e.webkitCompassAccuracy < 0)) {
-    return h + (flat ? angle : 0);
-  }
+  const ios = Number.isFinite(h) && h >= 0 && h < 360 && !(e.webkitCompassAccuracy < 0);
   // Ordinary relative alpha has an arbitrary zero. Only use Earth-referenced readings.
-  if (!(e.absolute || e.type === 'deviceorientationabsolute') || !Number.isFinite(e.alpha)) return null;
-  if (flat) return angle - e.alpha;
+  if (!ios && (!(e.absolute || e.type === 'deviceorientationabsolute') || !Number.isFinite(e.alpha))) return null;
+  const flat = Math.cos(b) * Math.cos(g) > Math.SQRT1_2;
   // Horizontal projection of the device's -Z axis (W3C Device Orientation, appendix A.1).
-  return Math.atan2(-Math.sin(g), Math.sin(b) * Math.cos(g)) * R2D - e.alpha;
+  const back = Math.atan2(-Math.sin(g), Math.sin(b) * Math.cos(g)) * R2D;
+  // Compass alone uses the screen's top edge like a map near flat. With Level the
+  // camera also rolls, so use the back's bearing to avoid counting the roll twice.
+  if (flat) return { heading: ios ? h : -e.alpha, flat, back };
+  return { heading: ios ? h : back - e.alpha, flat };
 }
-function readCompass(e) {
-  const heading = magneticHeading(e);
-  if (!tracking || !Number.isFinite(heading)) return;
-  if (tracking.heading == null) {
-    clearTimeout(tracking.timeout);
-    compassMsg.textContent = '';
-    hint.style.opacity = '0';
-  }
-  tracking.heading = heading;
-}
+const stopCompass = orientationToggle('compass', e => {
+  const reading = magneticHeading(e);
+  if (!Number.isFinite(reading?.heading) || (reading.flat && !Number.isFinite(reading.back))) return false;
+  tracking ??= { declination: magDeclination(PLACE.lat, PLACE.lon), last: performance.now() };
+  tracking.reading = reading;
+  return true;
+}, () => {
+  tracking = null;
+  controls.minAzimuthAngle = -Infinity;
+  controls.maxAzimuthAngle = Infinity;
+  bearing.textContent = '';
+});
 function followCompass(now) {
-  if (tracking?.heading == null || HZ.k < 1) return;
+  if (!tracking || HZ.k < 1) return;
   // OrbitControls measures the camera's angle from +Z. Looking east puts the camera west of its target.
   // Constrain just that angle, leaving vertical drag, pan and pinch zoom intact.
-  const target = tracking.heading + tracking.declination;
+  const { heading, flat, back } = tracking.reading;
+  let target = heading + tracking.declination;
+  if (flat) {
+    const direction = tilt && tilt.polar < 0.035 ? tilt.deviceRoll : back;
+    target += tilt ? direction : screenAngle();
+  }
   const current = -controls.getAzimuthalAngle() * R2D;
   const delta = wrap180(target - current);
-  const k = STILL || Math.abs(delta) < 0.1 ? 1 : 1 - Math.exp(-(now - tracking.last) / 100);
+  const k = STILL || Math.abs(delta) < 0.1 ? 1 : 1 - Math.exp(-Math.max(0, now - tracking.last) / (tilt ? 65 : 100));
   tracking.last = now;
   const az = wrap180(current + k * delta);
   controls.minAzimuthAngle = controls.maxAzimuthAngle = -az * D2R;
   const degrees = mod(Math.round(az), 360);
   const label = `${compass(degrees)} ${degrees}°`;
-  if (bearing.textContent !== label) bearing.textContent = label;
+  if (bearing.textContent !== label) { bearing.textContent = label; dirty = true; }
 }
-function stopCompass(message = '') {
-  clearTimeout(tracking?.timeout);
-  tracking = null;
-  window.removeEventListener('deviceorientation', readCompass);
-  window.removeEventListener('deviceorientationabsolute', readCompass);
-  controls.minAzimuthAngle = -Infinity;
-  controls.maxAzimuthAngle = Infinity;
-  compassButton.setAttribute('aria-pressed', 'false');
-  bearing.textContent = '';
-  compassMsg.textContent = message;
-}
-compassButton.addEventListener('click', async () => {
-  if (tracking) return stopCompass();
-  if (!window.isSecureContext) return stopCompass('Open this page over HTTPS to use the compass.');
-  if (!window.DeviceOrientationEvent) return stopCompass('Compass unavailable in this browser. Drag to turn.');
-  const session = { heading: null, declination: magDeclination(PLACE.lat, PLACE.lon), last: performance.now() };
-  tracking = session;
-  compassButton.setAttribute('aria-pressed', 'true');
-  compassMsg.textContent = 'Waiting for compass…';
-  if (typeof DeviceOrientationEvent.requestPermission === 'function') {
-    let granted = false;
-    try { granted = await DeviceOrientationEvent.requestPermission(true) === 'granted'; } catch {}
-    if (tracking !== session) return; // cancelled or left Horizon during the permission prompt
-    if (!granted) return stopCompass('Allow motion and orientation access to use the compass.');
-  }
-  window.addEventListener('deviceorientationabsolute', readCompass);
-  window.addEventListener('deviceorientation', readCompass);
-  session.timeout = setTimeout(() => stopCompass('No compass reading. Drag to turn or tap to retry.'), 4000);
+
+const stopLevel = orientationToggle('level', e => {
+  if (!Number.isFinite(e.beta) || !Number.isFinite(e.gamma)) return false;
+  // Earth's up vector in the phone's natural axes (right, top, out of the screen).
+  // It depends only on gravity, so a relative reading with no alpha is enough.
+  const b = e.beta * D2R, g = e.gamma * D2R;
+  const x = -Math.cos(b) * Math.sin(g), y = Math.sin(b), z = Math.cos(b) * Math.cos(g);
+  tilt ??= { roll: 0, deviceRoll: screenAngle(), last: performance.now() };
+  tilt.polar = Math.acos(clamp(z, -1, 1));
+  // Looking straight up or down, the projection is too short to give a stable roll.
+  if (Math.hypot(x, y) > 0.035) tilt.deviceRoll = Math.atan2(x, y) * R2D;
+  return true;
+}, () => {
+  tilt = null;
+  controls.minPolarAngle = 0;
+  controls.maxPolarAngle = Math.PI;
 });
-window.addEventListener('pagehide', () => stopCompass());
+function followLevel(now) {
+  if (!tilt || HZ.k < 1) return;
+  const k = STILL ? 1 : 1 - Math.exp(-Math.max(0, now - tilt.last) / 65);
+  tilt.last = now;
+  const polar = controls.getPolarAngle(), pitchDelta = tilt.polar - polar;
+  controls.minPolarAngle = controls.maxPolarAngle = Math.abs(pitchDelta) < 0.001 ? tilt.polar : polar + k * pitchDelta;
+  const rollDelta = wrap180(tilt.deviceRoll - screenAngle() - tilt.roll);
+  if (Math.abs(rollDelta) > 0.001) {
+    tilt.roll = wrap180(tilt.roll + (Math.abs(rollDelta) < 0.05 ? 1 : k) * rollDelta);
+    dirty = true;
+  }
+}
 
 // ---------- views: Galaxy and Nearby hold the galaxy still; Horizon holds your ground level and turns the galaxy round you ----------
 const qI = new THREE.Quaternion(), qH = new THREE.Quaternion(), mH = new THREE.Matrix4();
@@ -1108,8 +1174,8 @@ function setPreset(name) {
 function syncPresets() {
   const horizon = frameMode === 'horizon';
   document.querySelectorAll('[data-zoom]').forEach(b => b.setAttribute('aria-pressed', String(b.dataset.zoom === preset || (b.dataset.zoom === 'horizon' && horizon))));
+  if (!horizon && !$('compass-row').hidden) { stopCompass(); stopLevel(); }
   $('compass-row').hidden = !mobile || !horizon;
-  if (!horizon && (tracking || compassMsg.textContent)) stopCompass();
 }
 controls.addEventListener('start', () => {
   anim = null;
@@ -1267,7 +1333,11 @@ function loop(now) {
   requestAnimationFrame(loop);
   const moved = stepAnim(now);
   followCompass(now);
+  followLevel(now);
   const changed = controls.update();
+  // OrbitControls resets roll on every update. Roll the camera about its sightline
+  // afterwards so the model and its labels stay together and the UI stays upright.
+  if (tilt && HZ.k === 1) camera.rotateZ(tilt.roll * D2R);
   if (moved || changed || dirty) { dirty = false; try { render(); } catch (e) { console.error(e); } }
 }
 startFromAddress();
