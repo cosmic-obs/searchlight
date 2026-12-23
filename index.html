@@ -226,7 +226,7 @@ input[type="range"]::-moz-range-thumb { width: 16px; height: 16px; border-radius
   <p>Drag to turn the view, pinch or scroll to zoom toward the pointer, and right-drag (or drag with two fingers) to move it. Double-click or double-tap anything to fly to it and turn about it there. Tap or hover over something for its distance and where it is in your sky.</p>
   <p><b>Galaxy</b> and <b>Nearby</b> hold the galaxy still, so you watch your horizon swing round the Sun. <b>Horizon</b> holds your ground level instead, so you watch the galaxy wheel round you through the night. Pick a night and a time with the sliders, or press Play.</p>
   <p id="compass-help" hidden>In <b>Horizon</b>, tap <b>Level</b> to keep the horizon aligned with the ground as you tilt your phone. Drag sideways to turn, or choose your location and tap <b>Compass</b> to follow the direction you face. Nearby magnets can affect the bearing. Use either option or both, pinch to zoom, and tap again to switch each one off.</p>
-  <p>Each Messier object sits at its distance, in its direction from the Sun. The arms are drawn from a simple model of the galaxy's spiral, so their shapes are approximate; the distances are catalogue values.</p>
+  <p>Each Messier object sits at its distance, in its direction from the Sun. The Milky Way model comes from Cosmic Tilt. Its spiral arms follow Reid et al. (2019), with young clusters from Cantat-Gaudin et al. (2020) and tracers from ESA/Gaia/DPAC. The warp follows Zhou et al. (2025). Dust, colours and the far side of the arms are modelled.</p>
   <p class="more">More night-sky pages: <a href="../messier/">Messier Calendar</a> · <a href="../planets/">Planet Calendar</a> · <a href="../milky-way/">Milky Way Unrolled</a> · <a href="../">all</a></p>
 </section>
 
@@ -747,6 +747,8 @@ const HZ = { k: 0 }; // 0: the galaxy holds still; 1: your horizon holds still, 
 
 // ---------- the stars: arms, disc, bar and bulge, and a faint halo, each with a height ----------
 const PX = { value: 1 };
+const fallback = new THREE.Group();
+world.add(fallback);
 const starU = { uSun: { value: SUN.clone() }, uZ: { value: V3(0, 1, 0) }, uPx: PX, uLow: { value: 0.42 } };
 {
   let s = 11; const rnd = () => (s = (s * 16807) % 2147483647) / 2147483647, gau = () => (rnd() + rnd() + rnd() + rnd() - 2) * 1.73;
@@ -788,7 +790,7 @@ const starU = { uSun: { value: SUN.clone() }, uZ: { value: V3(0, 1, 0) }, uPx: P
       void main() { float r = length(gl_PointCoord - 0.5); if (r > 0.5) discard; gl_FragColor = vec4(vC, vA * smoothstep(0.5, 0.12, r)); }`,
   });
   const pts = new THREE.Points(g, m); pts.frustumCulled = false; pts.renderOrder = 2;
-  world.add(pts);
+  fallback.add(pts);
 }
 // a faint backdrop of far-off points, so that turning the view feels like turning in space
 {
@@ -820,12 +822,138 @@ const canvasTex = (w, h, paint) => { const c = document.createElement('canvas');
   });
   const g = new THREE.PlaneGeometry(36, 36); g.rotateX(-Math.PI / 2);
   const m = new THREE.Mesh(g, new THREE.MeshBasicMaterial({ map: tex, transparent: true, depthWrite: false, blending: THREE.AdditiveBlending, side: THREE.DoubleSide }));
-  m.renderOrder = 1; world.add(m);
+  m.renderOrder = 1; fallback.add(m);
   // the bulge's glow, round from any side
   const glow = canvasTex(256, 256, (c) => { const g2 = c.createRadialGradient(128, 128, 0, 128, 128, 128); g2.addColorStop(0, 'rgba(255,220,170,0.75)'); g2.addColorStop(0.25, 'rgba(255,205,150,0.25)'); g2.addColorStop(1, 'rgba(255,200,150,0)'); c.fillStyle = g2; c.fillRect(0, 0, 256, 256); });
   const sp = new THREE.Sprite(new THREE.SpriteMaterial({ map: glow, transparent: true, depthWrite: false, blending: THREE.AdditiveBlending }));
-  sp.scale.set(6.5, 4.2, 1); sp.renderOrder = 1; world.add(sp);
+  sp.scale.set(6.5, 4.2, 1); sp.renderOrder = 1; fallback.add(sp);
 }
+// CosmicTilt's galaxyVolumeModifier, in light-years. Trace from the camera to
+// the back face so flying into the disc works as well as viewing it from afar.
+const eye = { value: V3(0, 0, 0) };
+async function loadField(encoded) {
+  const bytes = Uint8Array.from(atob(encoded), c => c.charCodeAt(0));
+  const bitmap = await createImageBitmap(new Blob([bytes], { type: 'image/webp' }),
+    { premultiplyAlpha: 'none', colorSpaceConversion: 'none' });
+  const tex = new THREE.Texture(bitmap);
+  tex.flipY = false; // row zero is Galactic +Y
+  tex.needsUpdate = true;
+  return tex;
+}
+async function loadGalaxy() {
+  if (!renderer?.capabilities.isWebGL2) return;
+  // Start the large download independently so controls work immediately.
+  await new Promise((resolve, reject) => {
+    const script = document.createElement('script');
+    script.src = 'milky-way.js';
+    script.onload = resolve;
+    script.onerror = reject;
+    document.head.append(script);
+  });
+  const [disc, local] = await Promise.all(window.milkyWayMaps.map(loadField));
+  delete window.milkyWayMaps;
+  const material = new THREE.ShaderMaterial({
+    uniforms: { disc: { value: disc }, localMap: { value: local }, eye, uZ: starU.uZ },
+    transparent: true, depthWrite: false, side: THREE.BackSide, blending: THREE.AdditiveBlending,
+    vertexShader: `varying vec3 back;
+      void main() {
+        back = position;
+        gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+      }`,
+    fragmentShader: `
+      varying vec3 back;
+      uniform vec3 eye, uZ;
+      uniform sampler2D disc, localMap;
+      const vec3 bounds = vec3(50000., 50000., 9040.);
+      const vec4 heights = vec4(62., 850., 2260., 330.);
+      const vec3 central = vec3(1., .76, .54);
+      // Searchlight +z points to the Sun, -x to l=90, +y north.
+      vec3 gal(vec3 v) { return vec3(-v.z, -v.x, v.y); }
+      float warp(vec2 p) {
+        float r = length(p);
+        if (r <= 29354.) return 0.;
+        float angle = radians(-68.61 + r * (5.57 / 3261.6));
+        return .14 * (1. - 29354. / r) * dot(p, vec2(sin(angle), cos(angle)));
+      }
+      // Exact integral of each exponential vertical profile across a cell.
+      vec4 mass(float a, float b, float ds, vec4 h) {
+        vec4 x = .5 * exp(-abs(a) / h), y = .5 * exp(-abs(b) / h);
+        if (abs(b-a) < .1) return .5 * (x+y) * ds / h;
+        return ((a < 0.) == (b < 0.) ? abs(x-y) : 1.-x-y) * (ds / abs(b-a));
+      }
+      vec4 field(vec2 p, float width) {
+        vec2 q = p + vec2(26700., 0.);
+        float w = 1. - smoothstep(3500., 5000., max(abs(q.x), abs(q.y)));
+        vec4 f = vec4(0.);
+        if (w < 1.) f = textureLod(disc, .5 + vec2(1.,-1.) * p / 100000.,
+          log2(max(1., width * 2048. / 100000.)));
+        if (w > 0.) f = mix(f, textureLod(localMap, .5 + vec2(1.,-1.) * q / 10000.,
+          log2(max(1., width * 1024. / 10000.))), w);
+        return vec4((exp(f.rgb * 5.549076) - 1.) / 8., 2. * f.a);
+      }
+      void main() {
+        vec3 exitPoint = gal(back) * (26700. / 8.18);
+        vec3 ray = gal(back - eye) * (26700. / 8.18);
+        vec3 dir = normalize(ray);
+        float pixel = .72 * max(length(dFdx(dir)), length(dFdy(dir)));
+        vec3 spans = (bounds + sign(dir) * exitPoint) / max(abs(dir), vec3(.000001));
+        float distanceInBox = min(length(ray), min(spans.x, min(spans.y, spans.z)));
+        vec3 chord = dir * distanceInBox, start = exitPoint - chord;
+        float focus = .958 * smoothstep(.045, .18, abs(dir.z));
+        float mid = .5;
+        if (focus > 0.) {
+          mid = clamp(-start.z / chord.z, 0., 1.);
+          mid = clamp((warp(start.xy + chord.xy * mid) - start.z) / chord.z, 0., 1.);
+        }
+        float count = ceil(clamp(length(chord.xy) / 2500., 14., 28.));
+        float noise = fract(52.9829189 * fract(dot(gl_FragCoord.xy, vec2(.06711056,.00583715))));
+        float shift = .8 * (noise - .5) * (1. - focus * focus);
+        vec3 light = vec3(0.), trans = vec3(1.), a = start;
+        float z0 = a.z - warp(a.xy);
+        for (int i = 0; i < 28; i++) {
+          if (float(i) >= count) break;
+          // Concentrate cells near the warped midplane, where young stars live.
+          float delta = (float(i+1) + shift) / count - mid;
+          float v = delta / max(.000001, delta < 0. ? mid : 1. - mid);
+          float t = float(i+1) == count ? 1. : mid + delta * mix(1., v*v, focus);
+          vec3 b = start + t * chord, p = .5 * (a+b);
+          float ds = length(b-a), z1 = b.z - warp(b.xy);
+          vec4 m = mass(z0, z1, ds, heights);
+          vec4 f = field(p.xy, max(pixel * (length(ray) - (1.-t)*distanceInBox), .58*length(b.xy-a.xy)));
+          vec3 emission = (f.r * vec3(.54,.69,1.) + f.b * vec3(1.,.10,.23)) * m.x
+                        + f.g * mix(m.y, m.z, .18) * vec3(1.,.80,.64);
+          vec2 axes = mat2(-.8910065,.4539905,.4539905,.8910065) * p.xy;
+          vec2 bar = axes / vec2(8190.,2866.5);
+          if (dot(bar,bar) < 32.) {
+            vec4 bm = mass(a.z, b.z, ds, vec4(590.,147.,590.,147.));
+            emission += central * 5.082 * exp(-.5 * dot(bar,bar)) * mix(bm.x,bm.y,.35);
+          }
+          vec3 box = vec3(axes,p.z) / vec3(2293.,1441.,590.);
+          box *= box;
+          emission += central * 15.881117 * exp(-sqrt(sqrt(dot(box,box)))) * ds / 1180.;
+          vec3 dust = exp(-.5 * f.a * m.w * vec3(.81,1.10,1.43));
+          vec3 fromSun = p + vec3(26700.,0.,0.);
+          float up = smoothstep(-.03,.03,dot(fromSun,gal(uZ)) / max(length(fromSun),1.));
+          light += trans * dust * emission * mix(.30,1.,up);
+          trans *= dust * dust;
+          a = b;
+          z0 = z1;
+        }
+        vec3 display = pow(1. - exp(-.203 * light), vec3(1./2.2));
+        // Give the compass and cluster symbols room to stand out close to the Sun.
+        float gain = mix(.46, .92, smoothstep(5., 25., distance(eye, vec3(0.,0.,8.18))));
+        gl_FragColor = vec4(max((display - .024) / .976, vec3(0.)), gain);
+      }`,
+  });
+  const k = R0 / 26700;
+  const volume = new THREE.Mesh(new THREE.BoxGeometry(100000*k, 18080*k, 100000*k), material);
+  volume.renderOrder = 1;
+  world.add(volume);
+  fallback.visible = false;
+  dirty = true;
+}
+loadGalaxy().catch(error => console.warn('Using schematic galaxy', error));
+
 // the beam: the half of the disc above your horizon, brighter the higher each direction stands, fading with distance from the Sun
 const beamU = { uSun: { value: SUN.clone() }, uZ: { value: V3(0, 1, 0) }, uTint: { value: new THREE.Color(1, 0.886, 0.698) } };
 {
@@ -936,8 +1064,16 @@ const L = {
 };
 L.sun.position.copy(SUN); L.core.position.set(0, 0, 0);
 L.orbit.position.set(-R0 * 1.06 * Math.sin(0.2), 0, R0 * 1.06 * Math.cos(0.2));
-for (const A of ARMS) label(A.n, 'arm', world, [0.5, 0.5]).position.copy(fromMap(...armPt(A.r, PHS + A.at).slice(0, 2)));
-label('Local Arm', 'arm', world, [0.5, 0.5]).position.copy(fromMap(...armPt(LOCAL.r, PHS - 0.3, LOCAL.k).slice(0, 2)));
+// Reid et al. arm segments from CosmicTilt's generate-galaxy-lightmap.py.
+// Name, kink radius and azimuth, pitch on the labelled side, label azimuth.
+for (const [name, r, kink, pitch, angle] of [
+  ['Norma', 4.46, 18, 19.5, 38], ['Scutum–Centaurus', 4.91, 23, 12.1, 84],
+  ['Sagittarius–Carina', 6.04, 24, 1, 49], ['Local', 8.26, 9, 11.4, 18],
+  ['Perseus', 8.87, 40, 10.3, -18], ['Outer', 12.24, 18, 9.4, 54],
+]) {
+  const radius = r * R0 / 8.15 * Math.exp((kink - angle) * D2R * Math.tan(pitch * D2R));
+  label(name + ' Arm', 'arm', world, [0.5, 0.5]).position.set(-radius * Math.sin(angle * D2R), 0, radius * Math.cos(angle * D2R));
+}
 for (const o of OBJS) { o.lbl = label(o.id, 'm'); o.lbl.position.copy(o.p); }
 // where labels collide, the less important one steps aside: the Sun and Sgr A* first, then the horizon's labels, the
 // compass, the arms, and the Messier numbers last
@@ -1212,6 +1348,7 @@ let caption = '';
 function render() {
   const ms = instant(), F = frame(jdOf(ms)), a = arch(F), sAlt = altAz(sunGal(F), F)[0], Zs = dirOf(F.Z), level = a.height < 3;
   applyFrame(F);
+  world.worldToLocal(eye.value.copy(camera.position));
   starU.uZ.value.copy(Zs); beamU.uZ.value.copy(Zs); symU.uZ.value.copy(Zs);
   beamU.uTint.value.setRGB(...(sAlt > -0.833 ? [0.86, 0.9, 0.95] : [1, 0.886, 0.698]));
   hzObj.matrix.makeBasis(dirOf(F.E), dirOf(F.N), Zs).setPosition(SUN); hzObj.matrixWorldNeedsUpdate = true;
